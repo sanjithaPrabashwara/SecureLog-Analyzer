@@ -9,18 +9,33 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
+import os
 import re
+import sys
 from collections import Counter
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable, Sequence
 
 
 FAILED_PASSWORD_RE = re.compile(
     r"Failed password for (?:invalid user )?(?P<username>\S+) "
     r"from (?P<ip>\d{1,3}(?:\.\d{1,3}){3})"
 )
+
+
+class LogAnalyzerError(Exception):
+    """Base class for expected, user-facing analyzer failures."""
+
+
+class LogFileError(LogAnalyzerError):
+    """Raised when a log file cannot be located or read."""
+
+
+class ReportWriteError(LogAnalyzerError):
+    """Raised when a report cannot be written to disk."""
 
 
 @dataclass(frozen=True)
@@ -107,40 +122,83 @@ def analyse_events(
 
 
 def analyse_log_file(log_path: Path, threshold: int = 3) -> AnalysisReport:
-    """Read and analyse a log file."""
-    if not log_path.exists():
-        raise FileNotFoundError(f"Log file not found: {log_path}")
+    """Read and analyse a log file.
 
-    if not log_path.is_file():
-        raise ValueError(f"Path is not a file: {log_path}")
-
-    with log_path.open("r", encoding="utf-8", errors="replace") as log_file:
-        events = load_failed_logins(log_file)
+    Raises:
+        LogFileError: when the path cannot be opened or read.
+        ValueError: when the threshold is invalid.
+    """
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as log_file:
+            events = load_failed_logins(log_file)
+    except FileNotFoundError as error:
+        raise LogFileError(f"Log file not found: {log_path}") from error
+    except IsADirectoryError as error:
+        raise LogFileError(f"Path is not a file: {log_path}") from error
+    except PermissionError as error:
+        raise LogFileError(f"Log file is not readable: {log_path}") from error
+    except OSError as error:
+        raise LogFileError(
+            f"Could not read log file {log_path}: {error}"
+        ) from error
 
     return analyse_events(events, threshold=threshold)
 
 
+def _write_atomically(
+    output_path: Path,
+    write_body: Callable[[io.TextIOBase], None],
+) -> None:
+    """Write a file via a temporary sibling so failures leave no partial output.
+
+    Raises:
+        ReportWriteError: when the destination cannot be created or written.
+    """
+    temp_path = output_path.with_name(f"{output_path.name}.{os.getpid()}.tmp")
+
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with temp_path.open("w", newline="", encoding="utf-8") as handle:
+            write_body(handle)
+        os.replace(temp_path, output_path)
+    except OSError as error:
+        raise ReportWriteError(
+            f"Could not write report to {output_path}: {error}"
+        ) from error
+    finally:
+        try:
+            if temp_path.is_file():
+                temp_path.unlink()
+        except OSError as cleanup_error:
+            print(
+                f"warning: could not remove temporary file {temp_path}: "
+                f"{cleanup_error}",
+                file=sys.stderr,
+            )
+
+
 def save_json_report(report: AnalysisReport, output_path: Path) -> None:
     """Save a report as JSON."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
-        json.dumps(asdict(report), indent=2),
-        encoding="utf-8",
-    )
+
+    def write_body(handle: io.TextIOBase) -> None:
+        json.dump(asdict(report), handle, indent=2)
+
+    _write_atomically(output_path, write_body)
 
 
 def save_csv_report(report: AnalysisReport, output_path: Path) -> None:
     """Save suspicious IP results as CSV."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with output_path.open("w", newline="", encoding="utf-8") as csv_file:
-        writer = csv.writer(csv_file)
+    def write_body(handle: io.TextIOBase) -> None:
+        writer = csv.writer(handle)
         writer.writerow(["ip_address", "failed_attempts", "classification"])
 
         for ip_address, failed_attempts in report.suspicious_ips.items():
             writer.writerow(
                 [ip_address, failed_attempts, "possible_brute_force"]
             )
+
+    _write_atomically(output_path, write_body)
 
 
 def print_report(report: AnalysisReport) -> None:
@@ -161,6 +219,23 @@ def print_report(report: AnalysisReport) -> None:
         print("\nNo IP addresses reached the configured threshold.")
 
 
+def positive_int(value: str) -> int:
+    """Parse a command-line integer that must be at least 1."""
+    try:
+        number = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            f"expected an integer, got {value!r}"
+        ) from error
+
+    if number < 1:
+        raise argparse.ArgumentTypeError(
+            f"must be at least 1, got {number}"
+        )
+
+    return number
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the command-line argument parser."""
     parser = argparse.ArgumentParser(
@@ -176,7 +251,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--threshold",
-        type=int,
+        type=positive_int,
         default=3,
         help="Failed attempts required to flag an IP. Default: 3",
     )
@@ -195,10 +270,15 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> int:
-    """Run the command-line application."""
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the command-line application.
+
+    Returns:
+        0 on success, 1 on a runtime failure, 130 on interruption.
+        Invalid command-line usage exits with 2 via argparse.
+    """
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     try:
         report = analyse_log_file(
@@ -207,13 +287,17 @@ def main() -> int:
         )
         save_json_report(report, args.json_output)
         save_csv_report(report, args.csv_output)
-        print_report(report)
-        print(f"\nJSON report: {args.json_output}")
-        print(f"CSV report: {args.csv_output}")
-        return 0
-    except (FileNotFoundError, ValueError, OSError) as error:
-        parser.error(str(error))
-        return 2
+    except LogAnalyzerError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("error: interrupted", file=sys.stderr)
+        return 130
+
+    print_report(report)
+    print(f"\nJSON report: {args.json_output}")
+    print(f"CSV report: {args.csv_output}")
+    return 0
 
 
 if __name__ == "__main__":
