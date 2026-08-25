@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from log_analyzer import (  # noqa: E402
     load_failed_logins,
     parse_failed_login,
 )
+from utils import filter_counts, prepare_output_path, sort_counts  # noqa: E402
 
 
 class TestSecureLogAnalyzer(unittest.TestCase):
@@ -66,6 +68,27 @@ class TestSecureLogAnalyzer(unittest.TestCase):
     def test_reject_invalid_threshold(self) -> None:
         with self.assertRaises(ValueError):
             analyse_events([], threshold=0)
+
+
+class TestUtils(unittest.TestCase):
+    def test_sort_counts_orders_by_count_then_key(self) -> None:
+        self.assertEqual(
+            list(sort_counts({"b": 1, "a": 1, "c": 5}).items()),
+            [("c", 5), ("a", 1), ("b", 1)],
+        )
+
+    def test_filter_counts_applies_minimum(self) -> None:
+        self.assertEqual(
+            filter_counts({"a": 3, "b": 2, "c": 4}, 3),
+            {"c": 4, "a": 3},
+        )
+
+    def test_prepare_output_path_creates_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            target = Path(temp_dir) / "reports" / "nested" / "report.json"
+
+            self.assertEqual(prepare_output_path(target), target)
+            self.assertTrue(target.parent.is_dir())
 
 
 if __name__ == "__main__":

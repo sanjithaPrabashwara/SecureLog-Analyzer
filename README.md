@@ -18,7 +18,8 @@ A beginner-friendly Python cybersecurity project that analyses authentication lo
 SecureLog-Analyzer/
 ├── src/
 │   ├── __init__.py
-│   └── log_analyzer.py
+│   ├── log_analyzer.py
+│   └── utils.py
 ├── sample_logs/
 │   └── auth.log
 ├── tests/

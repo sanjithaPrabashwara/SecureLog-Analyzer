@@ -16,6 +16,8 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Iterable
 
+from utils import filter_counts, prepare_output_path, sort_counts
+
 
 FAILED_PASSWORD_RE = re.compile(
     r"Failed password for (?:invalid user )?(?P<username>\S+) "
@@ -82,27 +84,14 @@ def analyse_events(
     ip_counts = Counter(event.ip_address for event in event_list)
     username_counts = Counter(event.username for event in event_list)
 
-    suspicious_ips = {
-        ip: count
-        for ip, count in sorted(
-            ip_counts.items(),
-            key=lambda item: (-item[1], item[0]),
-        )
-        if count >= threshold
-    }
-
     return AnalysisReport(
         total_failed_logins=len(event_list),
         unique_source_ips=len(ip_counts),
         unique_usernames=len(username_counts),
         threshold=threshold,
-        failed_logins_by_ip=dict(
-            sorted(ip_counts.items(), key=lambda item: (-item[1], item[0]))
-        ),
-        failed_logins_by_username=dict(
-            sorted(username_counts.items(), key=lambda item: (-item[1], item[0]))
-        ),
-        suspicious_ips=suspicious_ips,
+        failed_logins_by_ip=sort_counts(ip_counts),
+        failed_logins_by_username=sort_counts(username_counts),
+        suspicious_ips=filter_counts(ip_counts, threshold),
     )
 
 
@@ -122,8 +111,7 @@ def analyse_log_file(log_path: Path, threshold: int = 3) -> AnalysisReport:
 
 def save_json_report(report: AnalysisReport, output_path: Path) -> None:
     """Save a report as JSON."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
+    prepare_output_path(output_path).write_text(
         json.dumps(asdict(report), indent=2),
         encoding="utf-8",
     )
@@ -131,9 +119,9 @@ def save_json_report(report: AnalysisReport, output_path: Path) -> None:
 
 def save_csv_report(report: AnalysisReport, output_path: Path) -> None:
     """Save suspicious IP results as CSV."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    csv_path = prepare_output_path(output_path)
 
-    with output_path.open("w", newline="", encoding="utf-8") as csv_file:
+    with csv_path.open("w", newline="", encoding="utf-8") as csv_file:
         writer = csv.writer(csv_file)
         writer.writerow(["ip_address", "failed_attempts", "classification"])
 
